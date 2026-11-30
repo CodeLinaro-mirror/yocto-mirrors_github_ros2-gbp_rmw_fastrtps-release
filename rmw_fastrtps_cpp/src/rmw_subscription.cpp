@@ -13,21 +13,36 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <cstdio>
+#include <cstring>
 #include <string>
 #include <utility>
 
 #include "rmw/allocators.h"
 #include "rmw/error_handling.h"
+#include "rmw/get_topic_endpoint_info.h"
 #include "rmw/rmw.h"
+
+#include "rcpputils/scope_exit.hpp"
+#include "rcutils/logging_macros.h"
+
+#include "rmw_dds_common/qos.hpp"
 
 #include "rmw_fastrtps_shared_cpp/custom_participant_info.hpp"
 #include "rmw_fastrtps_shared_cpp/custom_subscriber_info.hpp"
+#include "rmw_fastrtps_shared_cpp/guid_utils.hpp"
+#include "rmw_fastrtps_shared_cpp/qos.hpp"
 #include "rmw_fastrtps_shared_cpp/rmw_common.hpp"
 #include "rmw_fastrtps_shared_cpp/rmw_context_impl.hpp"
 #include "rmw_fastrtps_shared_cpp/subscription.hpp"
+#include "rmw_fastrtps_shared_cpp/create_rmw_gid.hpp"
 
-#include "rmw_fastrtps_cpp/identifier.hpp"
-#include "rmw_fastrtps_cpp/subscription.hpp"
+#include "identifier.hpp"
+#include "subscription.hpp"
+
+#include "buffer_backend_context.hpp"
+#include "buffer_endpoint_registry.hpp"
+#include "rosidl_buffer_backend_registry/backend_utils.hpp"
 
 extern "C"
 {
@@ -68,6 +83,15 @@ rmw_create_subscription(
     node->implementation_identifier,
     eprosima_fastrtps_identifier,
     return nullptr);
+  RMW_CHECK_ARGUMENT_FOR_NULL(qos_policies, nullptr);
+
+  // Adapt any 'best available' QoS options
+  rmw_qos_profile_t adapted_qos_policies = *qos_policies;
+  rmw_ret_t ret = rmw_dds_common::qos_profile_get_best_available_for_topic_subscription(
+    node, topic_name, &adapted_qos_policies, rmw_get_publishers_info_by_topic);
+  if (RMW_RET_OK != ret) {
+    return nullptr;
+  }
 
   auto participant_info =
     static_cast<CustomParticipantInfo *>(node->context->impl->participant_info);
@@ -75,46 +99,110 @@ rmw_create_subscription(
     participant_info,
     type_supports,
     topic_name,
-    qos_policies,
+    &adapted_qos_policies,
     subscription_options,
     false);  // use no keyed topic
   if (!subscription) {
     return nullptr;
   }
-
-  auto common_context = static_cast<rmw_dds_common::Context *>(node->context->impl->common);
-  auto info = static_cast<CustomSubscriberInfo *>(subscription->data);
-
-  {
-    // Update graph
-    std::lock_guard<std::mutex> guard(common_context->node_update_mutex);
-    rmw_dds_common::msg::ParticipantEntitiesInfo msg =
-      common_context->graph_cache.associate_reader(
-      info->subscription_gid_, common_context->gid, node->name, node->namespace_);
-    rmw_ret_t rmw_ret = rmw_fastrtps_shared_cpp::__rmw_publish(
-      eprosima_fastrtps_identifier,
-      common_context->pub,
-      static_cast<void *>(&msg),
-      nullptr);
-    if (RMW_RET_OK != rmw_ret) {
+  auto cleanup_subscription = rcpputils::make_scope_exit(
+    [participant_info, subscription]() {
       rmw_error_state_t error_state = *rmw_get_error_state();
       rmw_reset_error();
-      static_cast<void>(common_context->graph_cache.dissociate_reader(
-        info->subscription_gid_, common_context->gid, node->name, node->namespace_));
-      rmw_ret = rmw_fastrtps_shared_cpp::destroy_subscription(
-        eprosima_fastrtps_identifier, participant_info, subscription);
-      if (RMW_RET_OK != rmw_ret) {
+      if (RMW_RET_OK != rmw_fastrtps_shared_cpp::destroy_subscription(
+        eprosima_fastrtps_identifier, participant_info, subscription))
+      {
         RMW_SAFE_FWRITE_TO_STDERR(rmw_get_error_string().str);
         RMW_SAFE_FWRITE_TO_STDERR(" during '" RCUTILS_STRINGIFY(__function__) "' cleanup\n");
         rmw_reset_error();
       }
       rmw_set_error_state(error_state.message, error_state.file, error_state.line_number);
-      return nullptr;
-    }
+    });
+
+  auto common_context = static_cast<rmw_dds_common::Context *>(node->context->impl->common);
+  auto info = static_cast<CustomSubscriberInfo *>(subscription->data);
+
+  // Update graph
+  if (RMW_RET_OK != common_context->add_subscriber_graph(
+      info->subscription_gid_,
+      node->name, node->namespace_))
+  {
+    return nullptr;
   }
+
   info->node_ = node;
   info->common_context_ = common_context;
 
+  // Register buffer-aware publisher discovery callback.
+  // CPU-only subscriptions use the shared CPU channel and don't need
+  // per-publisher metadata tracking, so skip the callback for them.
+  if (info->is_buffer_aware_ && !info->is_cpu_only_) {
+    auto state = info->buffer_state_;
+    auto * backend_context =
+      static_cast<const rmw_fastrtps_cpp::BufferBackendContext *>(
+      info->serialization_context_);
+    auto * buf_registry = static_cast<rmw_fastrtps_cpp::BufferEndpointRegistry *>(
+      node->context->impl->buffer_endpoint_registry);
+    if (buf_registry) {
+      buf_registry->register_publisher_discovery_callback(
+        subscription->topic_name,
+        info->subscription_gid_,
+        [state, backend_context](
+          const rmw_fastrtps_cpp::BufferEndpointInfo & pub_info)
+        {
+          if (!state->alive.load()) {
+            return;
+          }
+
+          std::string pub_hex = rmw_fastrtps_shared_cpp::gid_to_hex(pub_info.gid);
+
+          {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            if (!state->alive.load()) {
+              return;
+            }
+            if (state->publisher_metadata.count(pub_hex) > 0) {
+              return;
+            }
+
+            PublisherBufferMetadata meta;
+            meta.publisher_gid = pub_info.gid;
+            meta.publisher_endpoint_info = rmw_get_zero_initialized_topic_endpoint_info();
+            meta.publisher_endpoint_info.endpoint_type = RMW_ENDPOINT_PUBLISHER;
+            std::memcpy(
+              meta.publisher_endpoint_info.endpoint_gid,
+              pub_info.gid.data, RMW_GID_STORAGE_SIZE);
+            meta.backend_metadata = pub_info.backend_metadata;
+
+            if (backend_context) {
+              std::vector<rmw_topic_endpoint_info_t> existing_endpoints;
+              existing_endpoints.reserve(state->publisher_metadata.size());
+              for (const auto & [hex, m] : state->publisher_metadata) {
+                existing_endpoints.push_back(m.publisher_endpoint_info);
+              }
+
+              std::unordered_map<std::string,
+              std::vector<std::set<uint32_t>>> backend_endpoint_groups;
+              (void)rosidl_buffer_backend_registry::notify_endpoint_discovered(
+                backend_context->backend_instances,
+                meta.publisher_endpoint_info,
+                existing_endpoints,
+                backend_endpoint_groups,
+                pub_info.backend_metadata);
+            }
+
+            state->publisher_metadata[pub_hex] = std::move(meta);
+          }
+
+          RCUTILS_LOG_DEBUG_NAMED(
+            "rmw_fastrtps_cpp",
+            "Buffer subscription: publisher discovered, recorded '%s'",
+            pub_hex.c_str());
+        });
+    }
+  }
+
+  cleanup_subscription.cancel();
   return subscription;
 }
 
@@ -203,6 +291,47 @@ rmw_destroy_subscription(rmw_node_t * node, rmw_subscription_t * subscription)
     subscription->implementation_identifier,
     eprosima_fastrtps_identifier,
     return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+
+  auto info = static_cast<CustomSubscriberInfo *>(subscription->data);
+  if (info && info->is_buffer_aware_) {
+    {
+      auto & state = *info->buffer_state_;
+      std::lock_guard<std::mutex> lock(state.mutex);
+      state.alive.store(false);
+      state.publisher_metadata.clear();
+    }
+
+    auto * buf_registry = static_cast<rmw_fastrtps_cpp::BufferEndpointRegistry *>(
+      node->context->impl->buffer_endpoint_registry);
+    if (buf_registry) {
+      buf_registry->unregister_callbacks(info->subscription_gid_);
+    }
+
+    auto * participant_info =
+      static_cast<CustomParticipantInfo *>(node->context->impl->participant_info);
+
+    // Clean up the accelerated channel DataReader and Topic.
+    if (info->accel_data_reader_) {
+      info->subscriber_->delete_datareader(info->accel_data_reader_);
+      info->accel_data_reader_ = nullptr;
+    }
+    info->accel_data_reader_listener_.reset();
+    if (info->accel_topic_) {
+      info->dds_participant_->delete_topic(info->accel_topic_);
+      info->accel_topic_ = nullptr;
+    }
+
+    // Clean up the shared CPU channel DataReader and Topic.
+    if (info->cpu_data_reader_) {
+      info->subscriber_->delete_datareader(info->cpu_data_reader_);
+      info->cpu_data_reader_ = nullptr;
+    }
+    info->cpu_data_reader_listener_.reset();
+    if (info->cpu_topic_) {
+      participant_info->delete_topic(info->cpu_topic_, nullptr);
+      info->cpu_topic_ = nullptr;
+    }
+  }
 
   return rmw_fastrtps_shared_cpp::__rmw_destroy_subscription(
     eprosima_fastrtps_identifier, node, subscription);

@@ -16,7 +16,7 @@
 
 #include "rmw_fastrtps_shared_cpp/rmw_common.hpp"
 
-#include "rmw_fastrtps_cpp/identifier.hpp"
+#include "identifier.hpp"
 
 extern "C"
 {
@@ -60,5 +60,11 @@ rmw_event_set_callback(
     rmw_event,
     callback,
     user_data);
+}
+
+bool
+rmw_event_type_is_supported(rmw_event_type_t rmw_event_type)
+{
+  return rmw_fastrtps_shared_cpp::__rmw_event_type_is_supported(rmw_event_type);
 }
 }  // extern "C"

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 #include <string>
+#include <unordered_map>
 
 #include "fastdds/dds/core/policy/QosPolicies.hpp"
 #include "fastdds/dds/domain/DomainParticipant.hpp"
@@ -23,9 +24,10 @@
 #include "fastdds/dds/topic/Topic.hpp"
 #include "fastdds/dds/topic/TopicDescription.hpp"
 #include "fastdds/dds/topic/qos/TopicQos.hpp"
-#include "fastdds/rtps/resources/ResourceManagement.h"
+#include "fastdds/rtps/attributes/ResourceManagement.hpp"
 
 #include "rcutils/error_handling.h"
+#include "rcutils/logging_macros.h"
 #include "rcutils/macros.h"
 
 #include "rmw/allocators.h"
@@ -44,24 +46,24 @@
 #include "rmw_fastrtps_shared_cpp/rmw_common.hpp"
 #include "rmw_fastrtps_shared_cpp/utils.hpp"
 
-#include "rmw_fastrtps_cpp/identifier.hpp"
-#include "rmw_fastrtps_cpp/publisher.hpp"
+#include "identifier.hpp"
+#include "publisher.hpp"
+
+#include "buffer_backend_context.hpp"
+#include "rosidl_buffer_backend_registry/backend_utils.hpp"
+#include "rosidl_typesupport_fastrtps_cpp/message_type_support.h"
 
 #include "tracetools/tracetools.h"
 
 #include "type_support_common.hpp"
 
-using DataSharingKind = eprosima::fastdds::dds::DataSharingKind;
-
 rmw_publisher_t *
 rmw_fastrtps_cpp::create_publisher(
-  const CustomParticipantInfo * participant_info,
+  CustomParticipantInfo * participant_info,
   const rosidl_message_type_support_t * type_supports,
   const char * topic_name,
   const rmw_qos_profile_t * qos_policies,
-  const rmw_publisher_options_t * publisher_options,
-  bool keyed,
-  bool create_publisher_listener)
+  const rmw_publisher_options_t * publisher_options)
 {
   /////
   // Check input parameters
@@ -166,11 +168,11 @@ rmw_fastrtps_cpp::create_publisher(
   }
 
   auto cleanup_info = rcpputils::make_scope_exit(
-    [info, dds_participant]() {
-      delete info->listener_;
-      if (info->type_support_) {
-        dds_participant->unregister_type(info->type_support_.get_type_name());
-      }
+    [info, participant_info]() {
+      rmw_fastrtps_shared_cpp::remove_topic_and_type(
+        participant_info, info->publisher_event_, info->topic_, info->type_support_);
+      delete info->data_writer_listener_;
+      delete info->publisher_event_;
       delete info;
     });
 
@@ -180,7 +182,7 @@ rmw_fastrtps_cpp::create_publisher(
   /////
   // Create the Type Support struct
   if (!fastdds_type) {
-    auto tsupport = new (std::nothrow) MessageTypeSupport_cpp(callbacks);
+    auto tsupport = new (std::nothrow) MessageTypeSupport_cpp(callbacks, type_supports);
     if (!tsupport) {
       RMW_SET_ERROR_MSG("create_publisher() failed to allocate MessageTypeSupport");
       return nullptr;
@@ -190,48 +192,39 @@ rmw_fastrtps_cpp::create_publisher(
     fastdds_type.reset(tsupport);
   }
 
-  if (keyed && !fastdds_type->m_isGetKeyDefined) {
-    RMW_SET_ERROR_MSG("create_publisher() requested a keyed topic with a non-keyed type");
-    return nullptr;
-  }
-
-  if (ReturnCode_t::RETCODE_OK != fastdds_type.register_type(dds_participant)) {
+  if (eprosima::fastdds::dds::RETCODE_OK != fastdds_type.register_type(dds_participant)) {
     RMW_SET_ERROR_MSG("create_publisher() failed to register type");
     return nullptr;
   }
   info->type_support_ = fastdds_type;
 
-  if (!rmw_fastrtps_shared_cpp::register_type_object(type_supports, type_name)) {
-    RMW_SET_ERROR_MSG_WITH_FORMAT_STRING(
-      "failed to register type object with incompatible type %s",
-      type_name.c_str());
-    return nullptr;
-  }
+  info->type_support_->register_type_object_representation();
 
   /////
   // Create Listener
-  if (create_publisher_listener) {
-    info->listener_ = new (std::nothrow) PubListener(info);
+  info->publisher_event_ = new (std::nothrow) RMWPublisherEvent(info);
+  if (!info->publisher_event_) {
+    RMW_SET_ERROR_MSG("create_publisher() could not create publisher event");
+    return nullptr;
+  }
 
-    if (!info->listener_) {
-      RMW_SET_ERROR_MSG("create_publisher() could not create publisher listener");
-      return nullptr;
-    }
+  info->data_writer_listener_ = new (std::nothrow) CustomDataWriterListener(info->publisher_event_);
+  if (!info->data_writer_listener_) {
+    RMW_SET_ERROR_MSG("create_publisher() could not create publisher data writer listener");
+    return nullptr;
   }
 
   /////
   // Create and register Topic
   eprosima::fastdds::dds::TopicQos topic_qos = dds_participant->get_default_topic_qos();
   if (!get_topic_qos(*qos_policies, topic_qos)) {
-    RMW_SET_ERROR_MSG("create_publisher() failed setting topic QoS");
+    // get_topic_qos already set the error
     return nullptr;
   }
 
-  rmw_fastrtps_shared_cpp::TopicHolder topic;
-  if (!rmw_fastrtps_shared_cpp::cast_or_create_topic(
-      dds_participant, des_topic,
-      topic_name_mangled, type_name, topic_qos, true, &topic))
-  {
+  info->topic_ = participant_info->find_or_create_topic(
+    topic_name_mangled, type_name, topic_qos, info->publisher_event_);
+  if (!info->topic_) {
     RMW_SET_ERROR_MSG("create_publisher() failed to create topic");
     return nullptr;
   }
@@ -239,7 +232,7 @@ rmw_fastrtps_cpp::create_publisher(
   /////
   // Create DataWriter
 
-  // If the user defined an XML file via env "FASTRTPS_DEFAULT_PROFILES_FILE", try to load
+  // If the user defined an XML file via env "FASTDDS_DEFAULT_PROFILES_FILE", try to load
   // datawriter which profile name matches with topic_name. If such profile does not exist,
   // then use the default Fast DDS QoS.
   eprosima::fastdds::dds::DataWriterQos writer_qos = publisher->get_default_datawriter_qos();
@@ -252,28 +245,72 @@ rmw_fastrtps_cpp::create_publisher(
   // Modify specific DataWriter Qos
   if (!participant_info->leave_middleware_default_qos) {
     if (participant_info->publishing_mode == publishing_mode_t::ASYNCHRONOUS) {
-      writer_qos.publish_mode().kind = eprosima::fastrtps::ASYNCHRONOUS_PUBLISH_MODE;
+      writer_qos.publish_mode().kind = eprosima::fastdds::dds::ASYNCHRONOUS_PUBLISH_MODE;
     } else if (participant_info->publishing_mode == publishing_mode_t::SYNCHRONOUS) {
-      writer_qos.publish_mode().kind = eprosima::fastrtps::SYNCHRONOUS_PUBLISH_MODE;
+      writer_qos.publish_mode().kind = eprosima::fastdds::dds::SYNCHRONOUS_PUBLISH_MODE;
     }
 
     writer_qos.endpoint().history_memory_policy =
-      eprosima::fastrtps::rtps::PREALLOCATED_WITH_REALLOC_MEMORY_MODE;
+      eprosima::fastdds::rtps::PREALLOCATED_WITH_REALLOC_MEMORY_MODE;
 
     writer_qos.data_sharing().off();
   }
 
-  // Get QoS from RMW
-  if (!get_datawriter_qos(*qos_policies, writer_qos)) {
+  // Resolve the effective QoS before deciding whether to enable buffer endpoints.
+  const bool has_buffer_fields = callbacks->has_buffer_fields;
+  if (!get_datawriter_qos(
+      *qos_policies, *type_supports->get_type_hash_func(type_supports),
+      writer_qos, nullptr, nullptr))
+  {
     RMW_SET_ERROR_MSG("create_publisher() failed setting data writer QoS");
     return nullptr;
   }
 
+  // Buffer backends do not support transient-local durability. Those publishers
+  // use only the base DataWriter, which provides the required history cache.
+  const bool use_buffer_endpoints = has_buffer_fields &&
+    writer_qos.durability().kind !=
+    eprosima::fastdds::dds::TRANSIENT_LOCAL_DURABILITY_QOS;
+
+  std::unordered_map<std::string, std::string> backend_metadata;
+  if (use_buffer_endpoints) {
+    auto * backend_context =
+      static_cast<rmw_fastrtps_cpp::BufferBackendContext *>(
+      participant_info->buffer_serialization_context_);
+    if (backend_context) {
+      backend_metadata = rosidl_buffer_backend_registry::get_all_backend_metadata(
+        backend_context->backend_instances);
+    }
+    // CPU serialization is always implicitly supported by buffer-aware publishers.
+    // Advertise "cpu" so subscribers can discover this publisher via user_data.
+    if (backend_metadata.find("cpu") == backend_metadata.end()) {
+      backend_metadata["cpu"] = "";
+    }
+
+    // Rebuild user_data with buffer backend metadata for discovery.
+    if (!get_datawriter_qos(
+        *qos_policies, *type_supports->get_type_hash_func(type_supports),
+        writer_qos, nullptr, &backend_metadata))
+    {
+      RMW_SET_ERROR_MSG("create_publisher() failed setting buffer-aware data writer QoS");
+      return nullptr;
+    }
+  }
+
+  // Apply resource limits QoS if the type is keyed
+  if (fastdds_type->is_compute_key_provided &&
+    !participant_info->leave_middleware_default_qos)
+  {
+    rmw_fastrtps_shared_cpp::apply_qos_resource_limits_for_keys(
+      writer_qos.history(),
+      writer_qos.resource_limits());
+  }
+
   // Creates DataWriter with a mask enabling publication_matched calls for the listener
   info->data_writer_ = publisher->create_datawriter(
-    topic.topic,
+    info->topic_,
     writer_qos,
-    info->listener_,
+    info->data_writer_listener_,
     eprosima::fastdds::dds::StatusMask::publication_matched());
 
   if (!info->data_writer_) {
@@ -309,8 +346,9 @@ rmw_fastrtps_cpp::create_publisher(
       rmw_publisher_free(rmw_publisher);
     });
 
-  bool has_data_sharing = DataSharingKind::OFF != writer_qos.data_sharing().kind();
-  rmw_publisher->can_loan_messages = has_data_sharing && info->type_support_->is_plain();
+  // The type support in the RMW implementation is always XCDR1.
+  rmw_publisher->can_loan_messages =
+    info->type_support_->is_plain(eprosima::fastdds::dds::XCDR_DATA_REPRESENTATION);
   rmw_publisher->implementation_identifier = eprosima_fastrtps_identifier;
   rmw_publisher->data = info;
 
@@ -323,12 +361,77 @@ rmw_fastrtps_cpp::create_publisher(
 
   rmw_publisher->options = *publisher_options;
 
-  topic.should_be_deleted = false;
+  // Buffer-aware publisher setup
+  info->is_buffer_aware_ = use_buffer_endpoints;
+  if (use_buffer_endpoints) {
+    info->serialization_context_ = participant_info->buffer_serialization_context_;
+    info->backend_metadata_ = backend_metadata;
+    info->participant_ = dds_participant;
+    info->dds_publisher_ = publisher;
+
+    info->local_endpoint_info_ = rmw_get_zero_initialized_topic_endpoint_info();
+    info->local_endpoint_info_.endpoint_type = RMW_ENDPOINT_PUBLISHER;
+    std::memcpy(
+      info->local_endpoint_info_.endpoint_gid,
+      info->publisher_gid.data, RMW_GID_STORAGE_SIZE);
+
+    auto * backend_context =
+      static_cast<const rmw_fastrtps_cpp::BufferBackendContext *>(
+      info->serialization_context_);
+    if (backend_context) {
+      rosidl_buffer_backend_registry::notify_endpoint_created(
+        backend_context->backend_instances, info->local_endpoint_info_);
+    }
+
+    // Create CPU-only shared channel DataWriter.
+    // All CPU-only subscribers share this single channel instead of
+    // individual peer-to-peer endpoints.
+    std::string cpu_topic_name = topic_name_mangled + "/_buf_cpu";
+    eprosima::fastdds::dds::TopicQos cpu_topic_qos = dds_participant->get_default_topic_qos();
+    if (!get_topic_qos(*qos_policies, cpu_topic_qos)) {
+      RMW_SET_ERROR_MSG("create_publisher() failed setting CPU channel topic QoS");
+      return nullptr;
+    }
+    info->cpu_topic_ = participant_info->find_or_create_topic(
+      cpu_topic_name, type_name, cpu_topic_qos, nullptr);
+    if (!info->cpu_topic_) {
+      RMW_SET_ERROR_MSG("create_publisher() failed to create CPU channel topic");
+      return nullptr;
+    }
+
+    eprosima::fastdds::dds::DataWriterQos cpu_writer_qos = info->data_writer_->get_qos();
+    {
+      // Advertise the main DataWriter GID in user_data so that subscribers
+      // taking from the CPU channel can report it as publisher_gid. It must
+      // match rmw_get_gid_for_publisher(), which rclcpp relies on to drop the
+      // DDS copy of messages already delivered intra-process.
+      std::string main_gid_str =
+        encode_endpoint_gid_for_user_data(info->publisher_gid, "PGID:");
+      auto ud_vec = cpu_writer_qos.user_data().data_vec();
+      ud_vec.insert(ud_vec.end(), main_gid_str.begin(), main_gid_str.end());
+      cpu_writer_qos.user_data().setValue(ud_vec);
+    }
+    info->cpu_data_writer_ = publisher->create_datawriter(
+      info->cpu_topic_, cpu_writer_qos, nullptr);
+    if (!info->cpu_data_writer_) {
+      participant_info->delete_topic(info->cpu_topic_, nullptr);
+      info->cpu_topic_ = nullptr;
+      RMW_SET_ERROR_MSG("create_publisher() failed to create CPU channel DataWriter");
+      return nullptr;
+    }
+    info->cpu_data_writer_->get_statuscondition().set_enabled_statuses(
+      eprosima::fastdds::dds::StatusMask::none());
+
+    RCUTILS_LOG_DEBUG_NAMED(
+      "rmw_fastrtps_cpp",
+      "Created buffer-aware publisher on '%s'", topic_name);
+  }
+
   cleanup_rmw_publisher.cancel();
   cleanup_datawriter.cancel();
   cleanup_info.cancel();
 
-  TRACEPOINT(
+  TRACETOOLS_TRACEPOINT(
     rmw_publisher_init,
     static_cast<const void *>(rmw_publisher),
     info->publisher_gid.data);
